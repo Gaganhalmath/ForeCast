@@ -3,6 +3,7 @@ from tkinter import messagebox
 import threading
 import requests
 import time
+import spacy
 
 # ------------------------------
 # Config: Colors, fonts, sizes
@@ -91,17 +92,28 @@ def get_location_from_ip():
     return None
 
 def fetch_weather_openmeteo(lat, lon):
-    url = f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&current_weather=true"
+    # Add the 'daily' parameter to request a 7-day forecast from the API
+    url = (f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}"
+           f"&current_weather=true&daily=weathercode,temperature_2m_max,temperature_2m_min&timezone=auto")
     try:
         data = requests.get(url).json()
         if "current_weather" not in data: return None
         cw = data["current_weather"]
+        daily = data.get("daily", {})
         return {
             "temp": cw["temperature"],
             "windspeed": cw["windspeed"],
             "condition": WEATHER_CODES.get(cw["weathercode"], "Unknown"),
+            # Nest the forecast data for easy access
+            "forecast": {
+                "time": daily.get("time", []),
+                "temp_max": daily.get("temperature_2m_max", []),
+                "temp_min": daily.get("temperature_2m_min", []),
+                "code": daily.get("weathercode", []),
+            }
         }
-    except:
+    except requests.exceptions.RequestException as e:
+        print(f"Network error: {e}")
         return None
 
 # ------------------------------
@@ -112,63 +124,102 @@ class WeatherApp:
         self.root = root
         root.title("Weather — Neon")
         root.geometry(f"{APP_WIDTH}x{APP_HEIGHT}")
+        root.minsize(APP_WIDTH, APP_HEIGHT) # Set a minimum size
         root.configure(bg=BG_COLOR)
-        root.resizable(False, False)
+        root.resizable(True, True) # Allow resizing
+
+        # --- NLP Model Loading ---
+        self.nlp = None
+        try:
+            # Load the small English model for spaCy
+            self.nlp = spacy.load("en_core_web_sm")
+        except OSError:
+            print("spaCy model 'en_core_web_sm' not found.")
+            print("Please run: python -m spacy download en_core_web_sm")
 
         # Background
-        self.bg = tk.Canvas(root, width=APP_WIDTH, height=APP_HEIGHT, highlightthickness=0, bg=BG_COLOR)
-        self.bg.place(x=0, y=0)
-        draw_vertical_gradient(self.bg, 0, 0, APP_WIDTH, 180, "#071b2c", "#0f0f12")
-        draw_vertical_gradient(self.bg, 0, APP_HEIGHT-220, APP_WIDTH, APP_HEIGHT, "#0f0f12", "#061017")
+        self.bg = tk.Canvas(root, highlightthickness=0, bg=BG_COLOR)
+        self.bg.place(x=0, y=0, relwidth=1, relheight=1) # Use relative placement
+        self.redraw_gradients() # Initial draw
+        self.bg.bind("<Configure>", self.on_resize) # Redraw on resize
 
+        # --- Main Content Frame ---
+        # This frame will hold everything except the bottom chat bar
+        main_frame = tk.Frame(root, bg=BG_COLOR)
+        main_frame.pack(side="top", fill="both", expand=True)
+
+        # --- Chat Bar Setup (moved before main content so it's at the bottom) ---
+        self.chat_frame = tk.Frame(root, bg=CARD_BG, height=0)
+        self.chat_frame.pack(side="bottom", fill="x")
+        self.chat_frame.pack_propagate(False)
+
+        # --- UI Elements are now packed into main_frame ---
         # Title
-        tk.Label(root, text="WEATHER", font=FONT_H1, bg=BG_COLOR, fg=ACCENT).pack(pady=(22, 10))
+        tk.Label(main_frame, text="WEATHER", font=FONT_H1, bg=BG_COLOR, fg=ACCENT).pack(pady=(22, 10))
 
         # Input card
-        self.card = tk.Canvas(root, width=APP_WIDTH-40, height=98, bg=BG_COLOR, highlightthickness=0)
-        self.card.pack(pady=(8, 6))
-        rounded_rect(self.card, 2, 2, APP_WIDTH-42, 96, r=16, fill=CARD_BG)
-        self.card.create_text(18, 18, text="City", fill=MUTED, font=FONT_SM, anchor="w")
+        card_frame = tk.Frame(main_frame, bg=BG_COLOR)
+        card_frame.pack(pady=(8, 6), padx=20, fill="x")
 
+        tk.Label(card_frame, text="City", font=FONT_SM, bg=BG_COLOR, fg=MUTED).pack(anchor="w", padx=4)
+
+        input_subframe = tk.Frame(card_frame, bg=CARD_BG)
+        input_subframe.pack(fill="x")
+        
         self.city_var = tk.StringVar()
-        self.entry = tk.Entry(root, textvariable=self.city_var, font=FONT_MD, bg=ENTRY_BG, fg=TEXT_COLOR,
+        self.entry = tk.Entry(input_subframe, textvariable=self.city_var, font=FONT_MD, bg=ENTRY_BG, fg=TEXT_COLOR,
                               insertbackground=ACCENT, relief="flat")
-        self.entry.place(x=40, y=128, width=APP_WIDTH-160, height=34)
+        self.entry.pack(side="left", fill="x", expand=True, padx=(10, 5), pady=10, ipady=4)
         self.entry.bind("<Return>", lambda _: self.get_weather_clicked())
 
-        self.get_btn = tk.Button(root, text="GET", font=("Consolas", 12, "bold"),
+        self.get_btn = tk.Button(input_subframe, text="GET", font=("Consolas", 12, "bold"),
                                  bg=BTN_BG, fg=ACCENT, relief="flat", cursor="hand2",
                                  command=self.get_weather_clicked)
-        self.get_btn.place(x=APP_WIDTH-100, y=126, width=64, height=36)
+        self.get_btn.pack(side="right", padx=(0, 10), pady=10, ipadx=5, ipady=3)
         with_hover(self.get_btn, BTN_BG, "#121418", ACCENT, "#a6fff9")
 
-        self.ip_btn = tk.Button(root, text="Use my location", font=FONT_SM,
+        self.ip_btn = tk.Button(main_frame, text="Use my location", font=FONT_SM,
                                 bg=BG_COLOR, fg=MUTED, relief="flat", cursor="hand2",
                                 command=self.use_ip_location)
         self.ip_btn.pack(pady=(2, 4))
-                # Weather display labels
-        self.location_lbl = tk.Label(root, text="Location: --", font=FONT_H2, bg=BG_COLOR, fg=TEXT_COLOR)
-        self.temp_lbl = tk.Label(root, text="Temp: -- °C", font=("Consolas", 20, "bold"), bg=BG_COLOR, fg=ACCENT)
-        self.cond_lbl = tk.Label(root, text="Condition: --", font=FONT_MD, bg=BG_COLOR, fg=TEXT_COLOR)
-        self.wind_lbl = tk.Label(root, text="Wind: -- km/h", font=FONT_MD, bg=BG_COLOR, fg=TEXT_COLOR)
+        # Weather display labels
+        self.location_lbl = tk.Label(main_frame, text="Location: --", font=FONT_H2, bg=BG_COLOR, fg=TEXT_COLOR)
+        self.temp_lbl = tk.Label(main_frame, text="Temp: -- °C", font=("Consolas", 20, "bold"), bg=BG_COLOR, fg=ACCENT)
+        self.cond_lbl = tk.Label(main_frame, text="Condition: --", font=FONT_MD, bg=BG_COLOR, fg=TEXT_COLOR)
+        self.wind_lbl = tk.Label(main_frame, text="Wind: -- km/h", font=FONT_MD, bg=BG_COLOR, fg=TEXT_COLOR)
 
         self.location_lbl.pack(pady=6)
         self.temp_lbl.pack(pady=6)
         self.cond_lbl.pack(pady=6)
         self.wind_lbl.pack(pady=6)
 
-        # Status bar
-        self.status = tk.Label(root, text="", font=FONT_SM, bg=BG_COLOR, fg=MUTED)
-        self.status.pack(pady=(4, 0))
+        # --- Forecast Display ---
+        self.forecast_frame = tk.Frame(main_frame, bg=BG_COLOR)
+        self.forecast_frame.pack(pady=(10, 0), fill="x", padx=20)
 
-        # Chat bar setup
+        self.forecast_widgets = []
+        for i in range(5):
+            # Using a Canvas for rounded corners on each forecast item
+            day_canvas = tk.Canvas(self.forecast_frame, bg=BG_COLOR, height=30, highlightthickness=0)
+            day_canvas.pack(fill="x", pady=2) # This will now resize horizontally
+            # The rounded_rect will be drawn dynamically in the update UI method
+
+            day_lbl = tk.Label(day_canvas, text="Day", font=FONT_SM, bg=CARD_BG, fg=TEXT_COLOR, width=10, anchor="w")
+            day_lbl.place(x=10, y=5)
+
+            temp_lbl = tk.Label(day_canvas, text="H:--° L:--°", font=FONT_SM, bg=CARD_BG, fg=MUTED, width=12, anchor="e")
+            temp_lbl.pack(side="right", padx=10) # Use pack for better alignment
+
+            self.forecast_widgets.append({"day": day_lbl, "temp": temp_lbl, "canvas": day_canvas})
+
+        # Status bar
+        self.status = tk.Label(main_frame, text="", font=FONT_SM, bg=BG_COLOR, fg=MUTED)
+        self.status.pack(pady=(4, 0), side="bottom")
+
+        # Chat bar content
         self.chat_height = 0
         self.chat_open = False
         self.chat_target_height = 120
-
-        self.chat_frame = tk.Frame(root, bg=CARD_BG, height=0)
-        self.chat_frame.pack(side="bottom", fill="x")
-        self.chat_frame.pack_propagate(False)
 
         self.chat_entry = tk.Entry(self.chat_frame, font=FONT_MD, bg=ENTRY_BG, fg=TEXT_COLOR,
                                    insertbackground=ACCENT, relief="flat")
@@ -178,20 +229,33 @@ class WeatherApp:
         with_hover(self.chat_send, BTN_BG, "#121418", ACCENT, "#a6fff9")
 
         # Layout inside chat frame
-        pad = 10
-        self.chat_entry.place(x=pad, y=pad, width=APP_WIDTH - 2*pad - 72, height=38)
-        self.chat_send.place(x=APP_WIDTH - pad - 62, y=pad, width=62, height=38)
+        self.chat_send.pack(side="right", padx=10, pady=10, ipady=4)
+        self.chat_entry.pack(side="left", fill="x", expand=True, padx=10, pady=10, ipady=4)
 
-        # Chat toggle button
-        self.chat_toggle = tk.Button(root, text="💬 Chat", font=("Consolas", 12, "bold"),
+        # --- Bottom Bar for Chat Toggle ---
+        bottom_bar = tk.Frame(root, bg=BG_COLOR)
+        bottom_bar.pack(side="bottom", fill="x", pady=(0, 5))
+
+        self.chat_toggle = tk.Button(bottom_bar, text="💬 Chat", font=("Consolas", 12, "bold"),
                                      bg=BTN_BG, fg=ACCENT, relief="flat", cursor="hand2",
                                      command=self.toggle_chat)
         with_hover(self.chat_toggle, BTN_BG, "#121418", ACCENT, "#a6fff9")
-        self.chat_toggle.place(x=APP_WIDTH-100, y=APP_HEIGHT-48, width=72, height=32)
+        self.chat_toggle.pack(side="right", padx=20)
 
     # --------------------------
     # Logic methods
     # --------------------------
+    def on_resize(self, event):
+        # Debounce resize event to avoid excessive redraws
+        if hasattr(self, '_after_id'):
+            self.root.after_cancel(self._after_id)
+        self._after_id = self.root.after(100, self.redraw_gradients)
+
+    def redraw_gradients(self):
+        self.bg.delete("all")
+        draw_vertical_gradient(self.bg, 0, 0, self.root.winfo_width(), 180, "#071b2c", "#0f0f12")
+        draw_vertical_gradient(self.bg, 0, self.root.winfo_height()-220, self.root.winfo_width(), self.root.winfo_height(), "#0f0f12", "#061017")
+
     def set_status(self, text, color=MUTED):
         self.status.config(text=text, fg=color)
         self.status.update_idletasks()
@@ -247,6 +311,25 @@ class WeatherApp:
         self.wind_lbl.config(text=f"Wind: {weather['windspeed']} km/h")
         self.set_status("Updated.", ACCENT)
 
+        # Update the 5-day forecast display
+        forecast_data = weather.get("forecast")
+        if forecast_data:
+            # Use today's date to determine day names (e.g., "Today", "Tomorrow", "Wed")
+            today = time.strptime(forecast_data["time"][0], "%Y-%m-%d").tm_wday
+            day_names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+
+            for i in range(5):
+                if i < len(forecast_data["time"]):
+                    day_widget = self.forecast_widgets[i]
+                    canvas = day_widget["canvas"]
+                    rounded_rect(canvas, 0, 0, canvas.winfo_width(), 30, r=8, fill=CARD_BG)
+                    day_widget["canvas"].pack(fill="x", pady=2) # Make it visible
+                    day_name = "Today" if i == 0 else "Tomorrow" if i == 1 else day_names[(today + i) % 7]
+                    day_widget["day"].config(text=day_name)
+                    temp_max = forecast_data["temp_max"][i]
+                    temp_min = forecast_data["temp_min"][i]
+                    day_widget["temp"].config(text=f"H:{temp_max}° L:{temp_min}°")
+
     # --------------------------
     # Chat bar animation
     # --------------------------
@@ -274,8 +357,7 @@ class WeatherApp:
             e = ease_out_cubic(t)
             new_h = int(start_h + (end_h - start_h) * e)
             self.chat_height = new_h
-            self.chat_frame.config(height=new_h)
-            self.chat_toggle.place_configure(y=APP_HEIGHT - 48 - new_h)
+            self.chat_frame.config(height=new_h) # Only change the frame height
             if t < 1:
                 self.root.after(12, step)
         step()
@@ -284,12 +366,33 @@ class WeatherApp:
         msg = self.chat_entry.get().strip()
         if not msg:
             return
-        if msg.lower().startswith("weather in "):
+        city = None
+
+        # --- This is NLP Logic to find a city (Attempt 1) ---
+        if self.nlp:
+            doc = self.nlp(msg)
+            # This Checks for weather-related intent keywords
+            intent_keywords = {"weather", "forecast", "temperature", "temp", "how's"}
+            has_intent = any(token.lemma_.lower() in intent_keywords for token in doc)
+
+            if has_intent:
+                # Find a geopolitical entity (GPE), which includes cities/countries
+                for ent in doc.ents:
+                    if ent.label_ == "GPE":
+                        city = ent.text
+                        break # Use the first city found
+
+        # --- Fallback to simple string check (Attempt 2) ---
+        if not city and msg.lower().startswith("weather in "):
             city = msg[11:].strip()
-            self.city_var.set(city)
-            self.get_weather_clicked()
+
+        if city:
+            self.city_var.set(city) # Update the entry box
+            self.get_weather_clicked() # Trigger the search
         else:
-            self.set_status("Tip: try 'Weather in Dharwad'")
+            # Fallback if no city is found by either method
+            self.set_status("Tip: try 'What's the weather in London?'")
+
         self.chat_entry.delete(0, tk.END)
 
 # ------------------------------
